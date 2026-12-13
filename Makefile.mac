@@ -1,0 +1,155 @@
+# ZOYI ZT703S/ZT706S PC GUI - macOS build, plain make + clang++ against Qt 6.
+#
+#   brew install qt                 (or an official Qt install: QT_DIR=<Qt>/6.x/macos)
+#   make -f Makefile.mac            build the binary
+#   make -f Makefile.mac app        build ZoyiGUI.app (macdeployqt bundles Qt)
+#   make -f Makefile.mac zip        ZoyiGUI.zip, ready to hand out
+#
+# BUILD defaults to a folder under ~/Library/Caches. Override with BUILD=<dir>.
+#
+# Qt comes in as frameworks (dynamic). Homebrew's are built for the macOS they
+# were bottled on, which then is the app's minimum too; the official Qt
+# packages (QT_DIR) run on older systems, so releases are built with those.
+# The app is ad hoc signed.
+# Another Mac shows a Gatekeeper warning for it: right-click, Open, once.
+# A Developer ID signature plus notarization needs a paid Apple account.
+
+QT_DIR    ?=
+ifeq ($(QT_DIR),)
+QT_PREFIX := $(shell brew --prefix qt)
+QT_BASE   := $(shell brew --prefix qtbase)
+QT_FW     := $(QT_PREFIX)/lib
+MOC       := $(QT_BASE)/share/qt/libexec/moc
+MACDEPLOY := $(QT_PREFIX)/bin/macdeployqt
+QT_PLUGINS := $(QT_PREFIX)/share/qt/plugins
+else
+QT_FW     := $(QT_DIR)/lib
+MOC       := $(QT_DIR)/libexec/moc
+MACDEPLOY := $(QT_DIR)/bin/macdeployqt
+QT_PLUGINS := $(QT_DIR)/plugins
+endif
+
+BUILD  ?= $(HOME)/Library/Caches/zoyi_gui-build
+TARGET := $(BUILD)/zoyi_gui
+APP    := $(BUILD)/ZoyiGUI.app
+
+# Qt headers come through the frameworks. The C++ headers come from the SDK, not
+# the Command Line Tools folder, which can hold a stale copy.
+# The sources include <QWidget>, not <QtWidgets/QWidget>, so each framework's
+# Headers folder goes on the include path. -isystem keeps warnings out of Qt.
+HAS_BT    := $(if $(wildcard $(QT_FW)/QtBluetooth.framework),1,)
+QT_MODS   := QtCore QtGui QtWidgets QtSerialPort QtNetwork $(if $(HAS_BT),QtBluetooth)
+QT_INCS   := $(foreach m,$(QT_MODS),-isystem $(QT_FW)/$(m).framework/Headers)
+MOC_DEFS  := $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH)
+SDK       := $(shell xcrun --show-sdk-path)
+# The oldest macOS every bundled Qt framework runs on (the highest of their
+# LC_BUILD_VERSION minos), so the app states it instead of failing to load.
+MACOS_MIN := $(or $(shell for f in $(QT_MODS); do otool -l $(QT_FW)/$$f.framework/$$f | awk '/minos/ {print $$2; exit}'; done | sort -t. -k1,1n -k2,2n | tail -1),12.0)
+# ARCHS="arm64 x86_64" builds one binary for Apple Silicon and Intel Macs (official Qt is universal).
+ARCHS     ?=
+ARCHFLAGS := $(foreach a,$(ARCHS),-arch $(a))
+CXX       := clang++
+CXXFLAGS  := -std=c++17 -O2 -g -Wall -Wextra -mmacosx-version-min=$(MACOS_MIN) $(ARCHFLAGS) \
+             -nostdinc++ -isystem $(SDK)/usr/include/c++/v1 \
+             -DQT_NO_DEBUG -DQT_CORE_LIB -DQT_GUI_LIB -DQT_WIDGETS_LIB \
+             -DQT_SERIALPORT_LIB -DQT_NETWORK_LIB \
+             $(if $(HAS_BT),-DQT_BLUETOOTH_LIB -DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH) \
+             -F$(QT_FW) $(QT_INCS) -I.
+LDFLAGS   := -mmacosx-version-min=$(MACOS_MIN) $(ARCHFLAGS) -F$(QT_FW) \
+             -framework QtWidgets -framework QtGui -framework QtCore \
+             -framework QtSerialPort -framework QtNetwork \
+             $(if $(HAS_BT),-framework QtBluetooth) \
+             -Wl,-rpath,$(QT_FW)
+
+# Qt's Bluetooth permission backend is a static plugin that qmake/CMake link in on
+# their own. Without it Qt reports Bluetooth as denied ("Missing permission").
+ifneq ($(HAS_BT),)
+BT_PERM   := $(wildcard $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.a)
+ifeq ($(BT_PERM),)
+$(warning $(QT_PLUGINS)/permissions/libqdarwinbluetoothpermission.a not found: BLE scans will fail)
+else
+CXXFLAGS  += -DZOYI_BT_PERMISSION_PLUGIN
+LDFLAGS   += $(BT_PERM) -framework CoreBluetooth -framework Foundation
+endif
+endif
+
+SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
+OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
+
+MOC_HEADERS := $(if $(HAS_BT),core/bletransport.h) core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
+               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h \
+               ui/decoderpanel.h
+MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
+
+vpath %.h core ui .
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS) $(MOC_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(OBJS) $(MOC_OBJS) $(LDFLAGS)
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/moc_%.cpp: %.h
+	@mkdir -p $(dir $@)
+	$(MOC) $(MOC_DEFS) -F$(QT_FW) $(subst -isystem,-I,$(QT_INCS)) -I. $< -o $@
+
+$(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+# ZoyiGUI.app: Contents/MacOS/zoyi_gui + Info.plist + the app icon, then
+# macdeployqt copies the Qt frameworks and the cocoa platform plugin in and
+# fixes the load paths. macdeployqt runs `strip` by name, so /usr/bin goes first
+# on PATH for that call: a GNU binutils strip (Homebrew) corrupts the Mach-O and
+# the app is then killed with SIGKILL at launch, with no message.
+#
+# The Finder/Dock icon comes from the bundle only, never from the window icon:
+# CFBundleIconFile in the plist names this .icns, which has to be in Resources.
+# packaging/zoyi_gui.icns is checked in (generated once from packaging/
+# zoyi_gui.svg via a 16..512pt iconset and iconutil -c icns), so building needs
+# no SVG rasterizer.
+app: $(TARGET) Info.plist.in
+	rm -rf $(APP)
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
+	cp $(TARGET) $(APP)/Contents/MacOS/zoyi_gui
+	cp packaging/zoyi_gui.icns $(APP)/Contents/Resources/zoyi_gui.icns
+	sed 's/@MACOS_MIN@/$(MACOS_MIN)/' Info.plist.in > $(APP)/Contents/Info.plist
+	PATH=/usr/bin:$$PATH $(MACDEPLOY) $(APP)
+	codesign --force --deep --sign - $(APP)
+
+zip: app
+	cd $(BUILD) && rm -f ZoyiGUI.zip && ditto -c -k --keepParent --norsrc ZoyiGUI.app ZoyiGUI.zip
+	@echo $(BUILD)/ZoyiGUI.zip
+
+# Unit tests of the protocol decoders: plain C++17, no Qt needed.
+DECODE_SRCS := $(wildcard core/decode*.cpp)
+TEST_SRCS   := $(wildcard tests/*.cpp)
+$(BUILD)/decode_test: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test: $(BUILD)/decode_test
+	$(BUILD)/decode_test
+
+# The same tests under AddressSanitizer and UndefinedBehaviorSanitizer: any
+# report stops the run and fails it.
+$(BUILD)/decode_test_asan: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+	  -fno-sanitize-recover=all -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test-asan: $(BUILD)/decode_test_asan
+	$(BUILD)/decode_test_asan
+
+clean:
+	rm -rf $(BUILD)
+
+.SECONDARY:
+# Moc objects get a .d too: see the note in Makefile.
+-include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
+
+.PHONY: all app zip clean test test-asan

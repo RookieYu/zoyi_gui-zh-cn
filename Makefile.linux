@@ -1,0 +1,106 @@
+# ZOYI ZT703S/ZT706S PC GUI - Linux build against the distribution's Qt 6.
+#
+#   Debian/Ubuntu: apt install qt6-base-dev libqt6serialport6-dev qt6-connectivity-dev
+#   make -f Makefile.linux
+#   make -f Makefile.linux appimage LINUXDEPLOY=<linuxdeploy-$(uname -m).AppImage>
+#                                   (needs linuxdeploy-plugin-qt next to it or on PATH)
+#
+# QT_DIR=<Qt>/6.x/gcc_64 builds against an official Qt install instead of the
+# distribution's; releases use that, built on an older Ubuntu so the AppImage
+# runs on older distributions too.
+#
+# The serial port is /dev/ttyACM0 or similar: your user needs to be in the
+# dialout (or uucp) group to open it.
+
+QT_DIR   ?=
+ifeq ($(QT_DIR),)
+# Bluetooth only with the default Qt 6 packages: a PKGS override picks its own Qt.
+HAS_BT   := $(if $(filter undefined,$(origin PKGS)),$(shell pkg-config --exists Qt6Bluetooth && echo 1))
+PKGS     ?= Qt6Widgets Qt6SerialPort Qt6Network $(if $(HAS_BT),Qt6Bluetooth)
+MOC      ?= $(shell pkg-config --variable=libexecdir Qt6Core)/moc
+QT_CFLAGS := $(shell pkg-config --cflags $(PKGS)) $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH)
+QT_LIBS  := $(shell pkg-config --libs $(PKGS))
+else
+HAS_BT   := $(if $(wildcard $(QT_DIR)/include/QtBluetooth),1,)
+MOC      ?= $(QT_DIR)/libexec/moc
+QT_CFLAGS := -isystem $(QT_DIR)/include $(foreach m,QtCore QtGui QtWidgets QtSerialPort QtNetwork $(if $(HAS_BT),QtBluetooth),-isystem $(QT_DIR)/include/$(m)) $(if $(HAS_BT),-DQT_BLUETOOTH_LIB -DZOYI_HAS_BLUETOOTH -DZOYI_HAS_QT_BLUETOOTH)
+QT_LIBS  := -L$(QT_DIR)/lib -Wl,-rpath,$(QT_DIR)/lib $(if $(HAS_BT),-lQt6Bluetooth) -lQt6SerialPort -lQt6Network -lQt6Widgets -lQt6Gui -lQt6Core
+endif
+MOC_DEFS := $(if $(HAS_BT),-DZOYI_HAS_BLUETOOTH)
+
+BUILD    ?= build/linux
+TARGET   := $(BUILD)/zoyi_gui
+
+CXX      ?= g++
+CXXFLAGS := -std=c++17 -O2 -g -Wall -Wextra -fPIC -DQT_NO_DEBUG \
+            $(QT_CFLAGS) -I.
+LIBS     := $(QT_LIBS)
+
+SRCS := main.cpp $(wildcard core/*.cpp) $(wildcard ui/*.cpp)
+OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
+
+MOC_HEADERS := $(if $(HAS_BT),core/bletransport.h) core/scpiclient.h core/framepump.h core/mcpserver.h ui/mainwindow.h ui/waveview.h \
+               ui/overview.h ui/controldock.h ui/measbar.h ui/dmmpanel.h ui/genpanel.h ui/analysispanel.h ui/calwizard.h ui/menupanel.h \
+               ui/decoderpanel.h
+MOC_OBJS    := $(patsubst %.h,$(BUILD)/moc_%.o,$(MOC_HEADERS))
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS) $(MOC_OBJS)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(OBJS) $(MOC_OBJS) $(LIBS)
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/moc_%.cpp: %.h
+	@mkdir -p $(dir $@)
+	$(MOC) $(MOC_DEFS) -I. $< -o $@
+
+$(BUILD)/moc_%.o: $(BUILD)/moc_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+# AppImage: linuxdeploy copies the binary, Qt's libraries and plugins (QMAKE
+# tells its Qt plugin which Qt) and the icon into an AppDir and packs it.
+APPDIR      := $(BUILD)/AppDir
+# Native builds: x86_64 on PCs, aarch64 on 64-bit Raspberry Pi/ARM Linux.
+ARCH        ?= $(shell uname -m)
+APPIMAGE    := $(BUILD)/zoyi_gui-$(ARCH).AppImage
+LINUXDEPLOY ?= linuxdeploy-$(ARCH).AppImage # An absolute path, or one on PATH.
+
+appimage: $(TARGET)
+	rm -rf $(APPDIR) $(APPIMAGE)
+	cd $(BUILD) && QMAKE=$(if $(QT_DIR),$(QT_DIR)/bin/qmake,qmake6) OUTPUT=zoyi_gui-$(ARCH).AppImage \
+	  $(LINUXDEPLOY) --appdir AppDir -e zoyi_gui \
+	  -d $(CURDIR)/packaging/zoyi_gui.desktop -i $(CURDIR)/packaging/zoyi_gui.png \
+	  --plugin qt --output appimage
+
+# Unit tests of the protocol decoders: plain C++17, no Qt needed.
+DECODE_SRCS := $(wildcard core/decode*.cpp)
+TEST_SRCS   := $(wildcard tests/*.cpp)
+$(BUILD)/decode_test: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test: $(BUILD)/decode_test
+	$(BUILD)/decode_test
+
+# The same tests under AddressSanitizer and UndefinedBehaviorSanitizer: any
+# report stops the run and fails it.
+$(BUILD)/decode_test_asan: $(TEST_SRCS) $(DECODE_SRCS) $(wildcard core/decode*.h) tests/check.h
+	@mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined \
+	  -fno-sanitize-recover=all -Wall -Wextra -I. -o $@ $(TEST_SRCS) $(DECODE_SRCS)
+
+test-asan: $(BUILD)/decode_test_asan
+	$(BUILD)/decode_test_asan
+
+clean:
+	rm -rf $(BUILD)
+
+.SECONDARY:
+-include $(OBJS:.o=.d) $(MOC_OBJS:.o=.d)
+
+.PHONY: all appimage clean test test-asan

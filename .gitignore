@@ -1,0 +1,8 @@
+build/
+*.o
+*.d
+moc_*.cpp
+zoyi_gui
+zoyi_gui.exe
+*.log
+.DS_Store
